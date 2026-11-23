@@ -92,9 +92,11 @@
 (defvar fzfa-grep-wgrep-mode)
 (defvar fzfa-grep-wgrep-mode-map)
 (defvar compilation-in-progress)
+(defvar compilation-arguments)
 (defvar vertico--input)
 (defvar vertico--candidates)
 
+(declare-function agent-shell-status "agent-shell")
 (declare-function fzfa-preview-get "fzfa")
 (declare-function fzfa-preview-show "fzfa")
 (declare-function fzfa--location-preview "fzfa")
@@ -347,27 +349,6 @@ minibuffer buffer explicitly."
       (add-hook 'post-command-hook #'fzfa-extra--update-highlights nil t))))
 
 ;;; Candidate ordering and grep content filtering
-
-(defvar fzfa-extra--occur-initial-input nil
-  "When non-nil, injected as `:initial-input' into the
-`fzfa-completing-read' call made by `fzfa-swiper'.  Bound by
-`fzfa-extra-occur' so the picker opens pre-filled with the symbol
-under point, like `helm-occur'.")
-
-(defun fzfa-extra--inject-initial-input (orig &rest args)
-  "Around-advice for `fzfa-completing-read'.
-
-While `fzfa-extra--occur-initial-input' is bound, appends
-`:initial-input' to ARGS unless the caller already supplied one.
-Restricted to `fzfa-location' sessions so nested reads (e.g. an
-interactive `:directory' prompt) inside the session are untouched."
-  (if (and fzfa-extra--occur-initial-input
-           (eq (plist-get args :category) 'fzfa-location)
-           (not (plist-member args :initial-input)))
-      (apply orig (append args
-                          (list :initial-input
-                                fzfa-extra--occur-initial-input)))
-    (apply orig args)))
 
 (defvar fzfa-extra--exact-first-order nil
   "When non-nil, exact query-substring matches sort ahead of
@@ -707,21 +688,48 @@ light-grey `completions-annotations' face."
 
 (defface fzfa-extra-annotation-active
   '((t (:inherit font-lock-warning-face :weight bold)))
-  "Face for active status flags (compiling, agent:busy)."
+  "Face for active status flags (compiling, agent:busy, agent:waiting,
+failed compilations)."
   :group 'fzfa)
 
 (defvar agent-shell--state)
+
+(defvar-local fzfa-extra--compile-exit nil
+  "Exit status recorded for a finished compilation buffer.
+
+Set by `fzfa-extra--record-compile-exit' on
+`compilation-finish-functions': a number for normal exits, the
+symbol `signal' when the process died by signal, nil when no status
+was recorded (e.g. the buffer predates the hook).")
+
+(defun fzfa-extra--record-compile-exit (buffer _msg)
+  "Record BUFFER's compilation exit status in `fzfa-extra--compile-exit'.
+
+Runs on `compilation-finish-functions', which fires while the
+finished process is still on `compilation-in-progress' — stock
+`compile' keeps no exit status, so this is the only place to grab
+it.  Covers `ghostel-compile' too, which runs the same hook."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when-let* ((proc (cl-find-if
+                         (lambda (p) (eq (process-buffer p) buffer))
+                         compilation-in-progress)))
+        (setq fzfa-extra--compile-exit
+              (or (process-exit-status proc) 'signal))))))
 
 (defun fzfa-extra-annotate-buffer (cand)
   "Annotate buffer-name CAND for `fzfa-buffer'-style pickers.
 
 Shows the buffer's full file path (TRAMP paths kept verbatim),
-compilation status for compilation buffers, and agent-shell
-busy/idle state for agent-shell buffers.  The annotation is prefixed
+compilation status for compilation buffers (including the recorded
+exit status once finished) plus the command that was run,
+agent-shell busy/waiting/idle state and session title for
+agent-shell buffers.  The annotation is prefixed
 with a \"│\" separator since single-source pickers append it right
 after the candidate name; active states get
 `fzfa-extra-annotation-active', idle ones
-`fzfa-extra-annotation-status'."
+`fzfa-extra-annotation-status', details
+`fzfa-extra-annotation-path'."
   (when-let* ((buf (get-buffer cand)))
     (let ((path (when-let* ((file (buffer-file-name buf)))
                   ;; TRAMP names must stay verbatim; locally ~/ is
@@ -729,7 +737,8 @@ after the candidate name; active states get
                   (if (file-remote-p file)
                       file
                     (abbreviate-file-name file))))
-          (status nil))
+          (status nil)
+          (notes nil))
       (with-current-buffer buf
         (let ((proc (get-buffer-process buf)))
           ;; `compile' buffers report via `compilation-mode', but
@@ -741,7 +750,27 @@ after the candidate name; active states get
                     (and proc
                          (bound-and-true-p compilation-in-progress)
                          (memq proc compilation-in-progress)))
-            (push (if proc "compiling" "compiled") status)))
+            (push (cond
+                   (proc "compiling")
+                   ((eq fzfa-extra--compile-exit 'signal)
+                    "compiled:killed")
+                   ((numberp fzfa-extra--compile-exit)
+                    (if (zerop fzfa-extra--compile-exit)
+                        "compiled:ok"
+                      (format "compiled:exit %d" fzfa-extra--compile-exit)))
+                   (t "compiled"))
+                  status))
+            ;; `compilation-arguments' holds the `compilation-start'
+            ;; argument list — (COMMAND MODE NAME-FN HIGHLIGHT-REGEXP)
+            ;; — whose car is the command line that produced the buffer
+            ;; (multi-line for chained commands).
+            (when-let* ((args (and (boundp 'compilation-arguments)
+                                   compilation-arguments))
+                        (cmd (if (stringp args) args (car args)))
+                        ((and (stringp cmd)
+                              (not (string-empty-p cmd)))))
+              (push (replace-regexp-in-string
+                     "[ \t\n]+" " " (string-trim cmd)) notes)))
         ;; A buffer-file-name that does not exist on disk means the
         ;; file was never saved (find-file on a new path still sets
         ;; buffer-file-name).  Skip the check for TRAMP paths —
@@ -754,14 +783,34 @@ after the candidate name; active states get
         ;; `agent-shell--state' is defvar-local WITH an init form, so
         ;; every buffer lazily gets a fresh non-nil state — the mode
         ;; check is what actually restricts this to agent-shell
-        ;; buffers.
+        ;; buffers.  `agent-shell-status' distinguishes `blocked'
+        ;; (waiting for a permission/elicitation answer) from plain
+        ;; `busy'; fall back to the raw state flags on older versions.
         (when (and (derived-mode-p 'agent-shell-mode)
                    (bound-and-true-p agent-shell--state))
           (let* ((state agent-shell--state)
-                 (busy (or (map-elt state :active-requests)
-                           (eq (map-elt (map-elt state :heartbeat) :status)
-                               'busy))))
-            (push (if busy "agent:busy" "agent:idle") status))))
+                 (status-sym
+                  (or (and (fboundp 'agent-shell-status)
+                           (ignore-errors
+                             (agent-shell-status :shell-buffer buf)))
+                      (if (or (map-elt state :active-requests)
+                              (eq (map-elt (map-elt state :heartbeat)
+                                           :status)
+                                  'busy))
+                          'busy
+                        'ready))))
+            (push (pcase status-sym
+                    ('busy "agent:busy")
+                    ('blocked "agent:waiting")
+                    (_ "agent:idle"))
+                  status)
+            ;; The session title (set via `agent-shell-rename-session'
+            ;; or fetched from the agent) identifies what the buffer
+            ;; is doing; nil until the agent reports one.
+            (when-let* ((title (map-nested-elt state '(:session :title)))
+                        ((and (stringp title)
+                              (not (string-empty-p title)))))
+              (push title notes)))))
       (let* ((sep (propertize "    │ " 'face 'fzfa-extra-annotation-path))
              (path-str (and path
                             (propertize path
@@ -770,17 +819,27 @@ after the candidate name; active states get
               (mapconcat
                (lambda (s)
                  (propertize s 'face
-                             (if (member s '("compiling" "agent:busy"))
+                             (if (or (member s '("compiling" "agent:busy"
+                                                  "agent:waiting"))
+                                     (and (string-prefix-p "compiled:" s)
+                                          (not (string= s "compiled:ok"))))
                                  'fzfa-extra-annotation-active
                                'fzfa-extra-annotation-status)))
-               (nreverse status) " ")))
-        (when (or path-str (not (string-empty-p status-str)))
+               (nreverse status) " "))
+             (notes-str
+              (mapconcat
+               (lambda (s)
+                 (propertize s 'face 'fzfa-extra-annotation-path))
+               (nreverse notes) " ")))
+        (when (or path-str
+                  (not (string-empty-p status-str))
+                  (not (string-empty-p notes-str)))
           (concat sep
-                  (cond
-                   ((and path-str (not (string-empty-p status-str)))
-                    (concat path-str "   " status-str))
-                   (path-str path-str)
-                   (t status-str))))))))
+                  (mapconcat #'identity
+                             (cl-remove-if
+                              (lambda (s) (string-empty-p s))
+                              (list path-str status-str notes-str))
+                             "   ")))))))
 
 (defun fzfa-extra-buffer-affix (cands)
   "Affixation-function for `fzfa-extra-buffers'.
@@ -824,15 +883,12 @@ too slow for large recentf lists."
 
 ;;;###autoload
 (defun fzfa-extra-occur ()
-  "Like `fzfa-swiper', with occur-style exact-first ordering.
-
-Pre-fills the query with the symbol under point, like `helm-occur'."
+  "Like `fzfa-swiper', with occur-style exact-first ordering."
   (interactive)
   (require 'vertico)
   (require 'fzfa-emacs)
   (let ((fzf-native-filter-only-min-pool 1)
-        (fzfa-extra--exact-first-order t)
-        (fzfa-extra--occur-initial-input (thing-at-point 'symbol)))
+        (fzfa-extra--exact-first-order t))
     (with-no-warnings
       (vertico--advice #'fzfa-swiper))))
 
@@ -853,10 +909,23 @@ Pre-fills the query with the symbol under point, like `helm-occur'."
   (with-no-warnings
     (vertico--advice
      (lambda ()
-       (let* ((names (cl-loop for b in (buffer-list)
-                              unless (or (minibufferp b)
-                                         (string-prefix-p " " (buffer-name b)))
-                              collect (buffer-name b))))
+       ;; Order by `buffer-display-time' (bumped on every window
+       ;; display, selected or not) so displayed-but-never-selected
+       ;; buffers like *compilation* don't sink to the bottom the way
+       ;; raw `buffer-list' order lets them.  `sort' is stable, so
+       ;; ties and never-displayed buffers keep buffer-list order.
+       (let* ((bufs (cl-loop for b in (buffer-list)
+                             unless (or (minibufferp b)
+                                        (string-prefix-p " " (buffer-name b)))
+                             collect b))
+              (bufs (sort bufs
+                          (lambda (a b)
+                            (time-less-p
+                             (or (buffer-local-value 'buffer-display-time b)
+                                 0)
+                             (or (buffer-local-value 'buffer-display-time a)
+                                 0)))))
+              (names (cl-loop for b in bufs collect (buffer-name b))))
          (when-let* ((result (fzfa-completing-read
                               :candidates names :prompt "buffer: "
                               :category 'fzfa-buffer
@@ -983,6 +1052,11 @@ Retones the input face per `fzfa-extra-vertico-prompt-face'."
 (add-hook 'minibuffer-setup-hook
           #'fzfa-extra--maybe-enable-preview-toggle 90)
 
+;; Record compilation exit statuses for `fzfa-extra-annotate-buffer'.
+(with-eval-after-load 'compile
+  (add-hook 'compilation-finish-functions
+            #'fzfa-extra--record-compile-exit))
+
 (with-eval-after-load 'fzfa
   ;; Shadow the default preview entries (alist-get takes the first
   ;; match): location previews additionally highlight query matches
@@ -1008,10 +1082,7 @@ Retones the input face per `fzfa-extra-vertico-prompt-face'."
   (advice-add 'fzfa-all-completions :around
               #'fzfa-extra--grep-content-filter-advice)
   (advice-add 'fzfa--preview-call :around
-              #'fzfa-extra--preview-call-advice)
-  ;; `fzfa-extra-occur' pre-fill; inert unless the dynamic flag is bound.
-  (advice-add 'fzfa-completing-read :around
-              #'fzfa-extra--inject-initial-input))
+              #'fzfa-extra--preview-call-advice))
 
 ;; Vertico is a separate package: fzfa loads it lazily, so the
 ;; prompt-selection advice waits for vertico itself.

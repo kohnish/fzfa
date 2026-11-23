@@ -1122,6 +1122,51 @@ when `fzfa-preview-key' is nil."
       (define-key map (kbd fzfa-preview-key) #'fzfa-preview-current)
       (use-local-map map))))
 
+(defcustom fzfa-page-scroll t
+  "When non-nil, bind PageUp/PageDown to the scroll commands in `fzfa' minibuffers.
+
+`pixel-scroll-precision-mode-map' binds <prior>/<next> to
+`pixel-scroll-interpolate-*' and, as a `minor-mode-map-alist' entry,
+is searched before every local keymap — including
+`minibuffer-local-map' and `vertico-map'.  A buffer-local
+`minor-mode-overriding-map-alist' entry restores the scroll bindings
+on top: under vertico the commands are remapped to
+`vertico-scroll-down'/`vertico-scroll-up' (page-wise candidate
+movement); under other frontends they scroll the minibuffer window."
+  :type 'boolean
+  :group 'fzfa)
+
+(defvar fzfa-page-scroll-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [prior] #'scroll-down-command)
+    (define-key map [next] #'scroll-up-command)
+    map)
+  "Keymap binding PageUp/PageDown to the scroll commands.
+
+Installed buffer-locally via `minor-mode-overriding-map-alist' so it
+beats `pixel-scroll-precision-mode-map', which sits in
+`minor-mode-map-alist' and otherwise shadows every local map.")
+
+(defvar fzfa--page-scroll-keys nil
+  "Non-nil in minibuffers where `fzfa-page-scroll-map' is active.
+
+Variable half of the `minor-mode-overriding-map-alist' entry; set
+buffer-locally by `fzfa--minibuffer-install-page-scroll-keys'.")
+
+(defun fzfa--minibuffer-install-page-scroll-keys ()
+  "Install `fzfa-page-scroll-map' in the active minibuffer.
+
+Goes through `minor-mode-overriding-map-alist' rather than the local
+keymap because `pixel-scroll-precision-mode-map' (a
+`minor-mode-map-alist' entry) is searched before any local map and
+would otherwise swallow <prior>/<next>.  No-op when
+`fzfa-page-scroll' is nil."
+  (when fzfa-page-scroll
+    (setq-local fzfa--page-scroll-keys t)
+    (setq-local minor-mode-overriding-map-alist
+                (cons (cons 'fzfa--page-scroll-keys fzfa-page-scroll-map)
+                      minor-mode-overriding-map-alist))))
+
 ;;; Live preview
 ;;
 ;; Categories declare per-action handlers in `fzfa-preview-functions'.
@@ -1754,6 +1799,7 @@ naturally.  Covers initial entry and backspace-to-empty alike."
   (setq-local completion-styles '(fzfa))
   (fzfa--minibuffer-install-apply-key)
   (fzfa--minibuffer-install-preview-key)
+  (fzfa--minibuffer-install-page-scroll-keys)
   (when (bound-and-true-p icomplete-mode)
     ;; Pin `resize-mini-windows' to `grow-only' for the whole session.
     ;; Native auto-resize would otherwise shrink the pane during
