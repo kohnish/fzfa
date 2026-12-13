@@ -791,9 +791,10 @@ just produces inconsistent behavior."
   :group 'fzfa)
 
 (defcustom fzfa-external-open-command
-  (cond ((eq system-type 'darwin)              "open")
-        ((eq system-type 'gnu/linux)           "xdg-open")
-        ((memq system-type '(windows-nt cygwin)) "start"))
+  (cond ((eq system-type 'darwin)    "open")
+        ((eq system-type 'gnu/linux) "xdg-open")
+        ((eq system-type 'windows-nt) "start")
+        ((eq system-type 'cygwin)    "cygstart"))
   "Program used to open files matching `fzfa-external-extensions'.
 
 Nil disables external dispatch — every selection falls back to
@@ -826,8 +827,15 @@ so `fzfa--external-p' short-circuits to nil and we route straight to
    ((and fzfa-external-open-command
          (fzfa--external-p file)
          (not (file-directory-p file)))
-    (call-process fzfa-external-open-command nil 0 nil
-                  (expand-file-name file)))
+    (let ((file (expand-file-name file)))
+      (if (and (eq system-type 'windows-nt)
+               (fboundp 'w32-shell-execute)
+               ;; "start" is a cmd.exe builtin, not an executable —
+               ;; `call-process' can't reach it; go through the shell
+               ;; execute API instead.
+               (equal fzfa-external-open-command "start"))
+          (w32-shell-execute "open" file)
+        (call-process fzfa-external-open-command nil 0 nil file))))
    ((equal current-prefix-arg '(4))
     (find-file-other-window file))
    (t (find-file file))))
@@ -2022,39 +2030,405 @@ completion state for each request."
        (fboundp 'fzf-native-async-status)))
 
 (defun fzfa--command-api-p ()
-  "Non-nil when fzf-native can run persistent shell-command sources.
+  "Non-nil when fzfa can run persistent shell-command sources.
 
-fzf-native 2.7 provides this API on POSIX systems.  Its Windows module is
-batch-only, so `:candidates' sources remain available there while `:command'
-sources are rejected before calling an unavailable native function."
-  (and (fboundp 'fzf-native-async-start)
-       (fboundp 'fzf-native-async-stop)
-       (fzfa--session-api-p)))
+fzf-native 2.7 provides the native session API on POSIX systems.  Its
+Windows module is batch-only, so those targets fall back to the Elisp
+process backend (`fzfa--proc-backend-p'), which emulates the same
+handle protocol over `shell-file-name' subprocesses scored with
+`fzf-native-score-all'."
+  (or (fzfa--native-command-api-p)
+      (fzfa--proc-backend-p)))
 
 (defun fzfa--poll-generation (h)
   "Return handle H's refresh generation for poll-tick comparison.
 
-The `:snapshot-generation' from `fzf-native-async-status' increments once per
-published completed result, including automatic candidate-growth retries.  A
-poll tick therefore fires exactly when there is a new result to display,
-without building a candidate list.
+The `:snapshot-generation' from the async status call increments once
+per published result, including automatic candidate-growth retries.  A
+poll tick therefore fires exactly when there is a new result to
+display, without building a candidate list.
 
-Returns nil when H is dead or the command-session API is unavailable."
-  (when (fzfa--command-api-p)
-    (plist-get (fzf-native-async-status h) :snapshot-generation)))
+Returns nil when H is dead or no command backend is available."
+  (cond
+   ((fzfa-proc-handle-p h)
+    (fzfa-proc-handle-generation h))
+   ((fzfa--native-command-api-p)
+    (plist-get (fzf-native-async-status h) :snapshot-generation))))
+
+(defun fzfa--defer-async-stop-one (h)
+  "Stop a single async handle H, dispatching on backend.
+
+PROC-HANDLE structs are killed directly; anything else is a native
+fzf-native handle stopped via `fzf-native-async-stop'."
+  (cond
+   ((fzfa-proc-handle-p h) (fzfa--proc-stop h))
+   (h (fzf-native-async-stop h))))
 
 (defun fzfa--defer-async-stop (handles)
-  "Stop each of HANDLES via `fzf-native-async-stop'.
+  "Stop each of HANDLES via the active async backend.
 
 HANDLES may be a single async handle, a list, or a vector; nil values
 \(including nil HANDLES) are ignored."
   (cond
    ((null handles))
    ((vectorp handles)
-    (cl-loop for h across handles when h do (fzf-native-async-stop h)))
+    (cl-loop for h across handles when h do (fzfa--defer-async-stop-one h)))
    ((listp handles)
-    (dolist (h handles) (when h (fzf-native-async-stop h))))
-   (t (fzf-native-async-stop handles))))
+    (dolist (h handles) (when h (fzfa--defer-async-stop-one h))))
+   (t (fzfa--defer-async-stop-one handles))))
+
+;;; Elisp process backend
+;;
+;; fzf-native's Windows module is batch-only: the scoring entry points
+;; are exported but the whole `fzf-native-async-*' session API is
+;; compiled only for darwin / gnu/linux / FreeBSD.  On those targets
+;; `:command' sources run through an ordinary Emacs subprocess —
+;; `shell-file-name' invoked with `shell-command-switch', so command
+;; strings keep their usual shell semantics — and queries are scored
+;; in Lisp with `fzf-native-score-all'.  The handle below implements
+;; the slice of the native session protocol fzfa consumes: a
+;; monotonic :snapshot-generation, per-request ids, and
+;; status/snapshot plists.
+
+(defconst fzfa--proc-backend-systems '(windows-nt cygwin ms-dos)
+  "system-types eligible for the Elisp process backend.
+These are the targets whose bundled fzf-native module lacks the async
+session API.")
+
+(defun fzfa--proc-backend-p ()
+  "Non-nil when `:command' sources can use the Elisp process backend."
+  (memq system-type fzfa--proc-backend-systems))
+
+(defun fzfa--native-command-api-p ()
+  "Non-nil when the native fzf-native session API is available."
+  (and (fboundp 'fzf-native-async-start)
+       (fboundp 'fzf-native-async-stop)
+       (fzfa--session-api-p)))
+
+(cl-defstruct (fzfa-proc-handle (:constructor fzfa-proc-handle-create)
+                                (:copier nil))
+  "Runtime state for one Elisp-backed shell producer.
+
+Mirrors the slice of the fzf-native async handle protocol that fzfa
+consumes.  LINES holds completed stdout lines newest-first; REQUESTS
+is an alist (ID . plist) of matcher requests, newest first."
+  process          ; subprocess or nil
+  out-buffer       ; stdout buffer (process-filter target)
+  err-buffer       ; stderr buffer
+  lines            ; completed stdout lines, newest first
+  pending          ; partial line awaiting its newline
+  pool-size        ; total accepted lines (live :total/:pool-generation)
+  generation       ; monotonic counter: bumps per accepted line batch
+  dead             ; non-nil once the sentinel observed process exit
+  exit-status      ; nil while running, integer after exit (-1 on signal)
+  stderr           ; collected stderr text, tail-capped
+  next-request     ; most recently handed-out request id
+  requests)        ; alist (ID . request-plist), newest first
+
+(defcustom fzfa-proc-rescore-interval 0.15
+  "Minimum seconds between re-scores of a live process-backend pool.
+
+While the producer is still running, status polls reuse the cached
+score until this interval elapses, so partial results stream without
+re-scoring the whole pool on every 50ms render tick.  A finished
+process is always re-scored so its final state can publish."
+  :type 'number
+  :group 'fzfa)
+
+(defconst fzfa--proc-max-requests 24
+  "Bound on live matcher requests retained per process handle.
+
+Older request ids fall off the alist and report `superseded' if ever
+polled again — fzfa only ever polls the latest id, so this only
+bounds memory.")
+
+(defun fzfa--proc-accept-line (line)
+  "Return LINE normalized for the candidate pool, or nil to drop it.
+
+Applies `fzfa-max-line-length' (positive drops overlong lines,
+negative truncates) and rejects embedded NULs, mirroring the native
+reader's record policy."
+  (when (and (> (length line) 0)
+             (not (string-match-p "\0" line)))
+    (let ((mll fzfa-max-line-length))
+      (cond
+       ((and (integerp mll) (> mll 0) (> (length line) mll)) nil)
+       ((and (integerp mll) (< mll 0))
+        (substring line 0 (min (length line) (- mll))))
+       (t line)))))
+
+(defun fzfa--proc-filter (handle string)
+  "Accumulate STRING into HANDLE's line pool.
+
+PROC is the source process; STRING is already-decoded output.
+Complete lines are pushed newest-first onto `fzfa-proc-handle-lines';
+the trailing partial line stays in `fzfa-proc-handle-pending'."
+  (when (and (fzfa-proc-handle-p handle)
+             (not (fzfa-proc-handle-dead handle)))
+    (let ((pending (concat (fzfa-proc-handle-pending handle) string))
+          (start 0)
+          added)
+      (while (string-match "\n" pending start)
+        (let* ((nl (match-beginning 0))
+               (line (substring pending start nl))
+               (line (if (and (> (length line) 0)
+                              (eq (aref line (1- (length line))) ?\r))
+                         (substring line 0 (1- (length line)))
+                       line))
+               (line (fzfa--proc-accept-line line)))
+          (when line (push line added))
+          (setq start (1+ nl))))
+      (setf (fzfa-proc-handle-pending handle) (substring pending start))
+      (when added
+        (setf (fzfa-proc-handle-lines handle)
+              (nconc added (fzfa-proc-handle-lines handle)))
+        (cl-incf (fzfa-proc-handle-pool-size handle) (length added))
+        (cl-incf (fzfa-proc-handle-generation handle) (length added))))))
+
+(defun fzfa--proc-sentinel (handle proc _event)
+  "Mark HANDLE dead once PROC exits; flush its trailing partial line."
+  (when (and (fzfa-proc-handle-p handle)
+             (not (fzfa-proc-handle-dead handle))
+             (memq (process-status proc) '(exit signal failed)))
+    ;; EOF terminates the final record even without a newline.
+    (when-let* ((pending (fzfa-proc-handle-pending handle)))
+      (unless (string-empty-p pending)
+        (when-let* ((line (fzfa--proc-accept-line pending)))
+          (push line (fzfa-proc-handle-lines handle))
+          (cl-incf (fzfa-proc-handle-pool-size handle))
+          (cl-incf (fzfa-proc-handle-generation handle)))))
+    (setf (fzfa-proc-handle-pending handle) ""
+          (fzfa-proc-handle-dead handle) t
+          (fzfa-proc-handle-exit-status handle)
+          (if (eq (process-status proc) 'exit)
+              (process-exit-status proc)
+            -1)
+          (fzfa-proc-handle-stderr handle)
+          (if (buffer-live-p (fzfa-proc-handle-err-buffer handle))
+              (with-current-buffer (fzfa-proc-handle-err-buffer handle)
+                (let ((text (buffer-substring-no-properties
+                             (point-min) (point-max))))
+                  (if (> (length text) 8192)
+                      (substring text (- (length text) 8192))
+                    text)))
+            ""))
+    (cl-incf (fzfa-proc-handle-generation handle))))
+
+(defun fzfa--proc-start (cmd dir)
+  "Start CMD via `shell-file-name' in DIR; return a proc handle.
+
+The command string is passed verbatim as the shell's `-c' argument,
+matching the native backend's `/bin/sh -c' semantics.  On Windows
+native `shell-file-name' is cmdproxy, so commands use cmd.exe syntax;
+point `shell-file-name' at bash/zsh for POSIX syntax."
+  (let* ((handle (fzfa-proc-handle-create))
+         (default-directory (or dir default-directory))
+         (out-buf (generate-new-buffer " *fzfa-shell-out*"))
+         (err-buf (generate-new-buffer " *fzfa-shell-err*"))
+         (proc (make-process
+                :name "fzfa-shell"
+                :buffer out-buf
+                :stderr err-buf
+                :command (list shell-file-name shell-command-switch cmd)
+                :connection-type nil
+                :filter (lambda (_p s) (fzfa--proc-filter handle s))
+                :sentinel (lambda (p e) (fzfa--proc-sentinel handle p e)))))
+    (set-process-query-on-exit-flag proc nil)
+    (setf (fzfa-proc-handle-process handle) proc
+          (fzfa-proc-handle-out-buffer handle) out-buf
+          (fzfa-proc-handle-err-buffer handle) err-buf)
+    ;; Close stdin so commands that read it see EOF, matching the
+    ;; native reader which never writes to the producer.
+    (ignore-errors (process-send-eof proc))
+    handle))
+
+(defun fzfa--proc-stop (handle)
+  "Kill HANDLE's subprocess and release its buffers."
+  (when (fzfa-proc-handle-p handle)
+    (when-let* ((proc (fzfa-proc-handle-process handle)))
+      (when (process-live-p proc)
+        (delete-process proc))
+      (setf (fzfa-proc-handle-process handle) nil))
+    (dolist (buf (list (fzfa-proc-handle-out-buffer handle)
+                       (fzfa-proc-handle-err-buffer handle)))
+      (when (and buf (buffer-live-p buf))
+        (kill-buffer buf)))
+    (setf (fzfa-proc-handle-out-buffer handle) nil
+          (fzfa-proc-handle-err-buffer handle) nil)))
+
+(defun fzfa--proc-lines (handle)
+  "Return HANDLE's accumulated lines in arrival order (fresh list)."
+  (nreverse (copy-sequence (fzfa-proc-handle-lines handle))))
+
+(defun fzfa--proc-score (lines query)
+  "Score LINES against QUERY with `fzf-native-score-all'.
+
+Bridges the same fzfa-* knobs as `fzfa--bridge-defcustoms', using the
+async-path highlight cap (`fzfa-highlight') since this backend feeds
+the async-shaped status/snapshot protocol."
+  (let ((fzf-native-batch-highlight fzfa-highlight)
+        (fzf-native-case-mode       fzfa-case-mode)
+        (fzf-native-fuzzy           fzfa-fuzzy)
+        (fzf-native-max-line-length fzfa-max-line-length))
+    (fzf-native-score-all lines query)))
+
+(defun fzfa--proc-submit (handle query limit)
+  "Register QUERY/LIMIT on HANDLE; return its new request id."
+  (let ((id (cl-incf (fzfa-proc-handle-next-request handle))))
+    (push (cons id (list :query          (substring-no-properties query)
+                         :limit          limit
+                         :result-gen     -1
+                         :result-time    0
+                         :result-filtered 0
+                         :result-total   0
+                         :result-cands   nil))
+          (fzfa-proc-handle-requests handle))
+    (when (> (length (fzfa-proc-handle-requests handle))
+             fzfa--proc-max-requests)
+      (setf (fzfa-proc-handle-requests handle)
+            (cl-subseq (fzfa-proc-handle-requests handle)
+                       0 fzfa--proc-max-requests)))
+    id))
+
+(defun fzfa--proc-request (handle id)
+  "Return request ID's plist on HANDLE, or nil."
+  (cdr (assq id (fzfa-proc-handle-requests handle))))
+
+(defun fzfa--proc-request-state (handle req)
+  "Return REQ's matcher state symbol for HANDLE.
+
+`running' while the producer lives, `complete' after exit, `failed'
+when scoring itself errored, `superseded' for evicted requests."
+  (cond
+   ((plist-get req :error) 'failed)
+   ((not (fzfa-proc-handle-dead handle)) 'running)
+   (t 'complete)))
+
+(defun fzfa--proc-ensure-scored (handle req)
+  "Refresh REQ's cached score when the pool advanced.
+
+Re-scores at most once per `fzfa-proc-rescore-interval' while the
+producer runs; a dead producer always re-scores so the final pool
+publishes.  Scoring errors are recorded on REQ as `:error'."
+  (let* ((now (float-time))
+         (gen (fzfa-proc-handle-generation handle))
+         (rgen (plist-get req :result-gen))
+         (stale (or (null rgen) (/= rgen gen)))
+         (due (or (fzfa-proc-handle-dead handle)
+                  (>= (- now (plist-get req :result-time))
+                      fzfa-proc-rescore-interval))))
+    (when (and stale due (not (plist-get req :error)))
+      (condition-case err
+          (let* ((query (plist-get req :query))
+                 (limit (plist-get req :limit))
+                 (lines (fzfa--proc-lines handle))
+                 (pool (length lines))
+                 (scored (if (string-empty-p query)
+                             lines
+                           (fzfa--proc-score lines query)))
+                 (filtered (length scored))
+                 (cands (if (and limit (< limit filtered))
+                            (cl-subseq scored 0 limit)
+                          scored)))
+            (setf (plist-get req :result-gen) gen
+                  (plist-get req :result-time) now
+                  (plist-get req :result-filtered) filtered
+                  (plist-get req :result-total) pool
+                  (plist-get req :result-cands) cands))
+        (error
+         (setf (plist-get req :error) (error-message-string err)
+               (plist-get req :result-gen) gen
+               (plist-get req :result-time) now))))
+    req))
+
+(defun fzfa--proc-status (handle request-id)
+  "Return the status plist for REQUEST-ID on HANDLE.
+
+A nil REQUEST-ID resolves to the most recently submitted request, as
+with `fzf-native-async-status'.
+
+Shape mirrors `fzf-native-async-status': :state, request identity,
+filtered/total counts, :stale, :snapshot-generation, and the
+independent producer fields :producer-error / :producer-exit-status.
+Candidate materialization lives in `fzfa--proc-snapshot'."
+  (let ((request-id (or request-id
+                        (1- (fzfa-proc-handle-next-request handle)))))
+  (let* ((req (fzfa--proc-request handle request-id))
+         (latest (fzfa-proc-handle-next-request handle))
+         (gen (fzfa-proc-handle-generation handle))
+         (pool (fzfa-proc-handle-pool-size handle)))
+    (if (null req)
+        ;; Evicted or never-issued id: report it superseded rather than
+        ;; pending so callers don't wait on a result that can't come.
+        (list :state 'superseded
+              :request-id request-id
+              :latest-request-id latest
+              :snapshot-generation gen
+              :total pool
+              :pool-generation pool)
+      (let* ((req (fzfa--proc-ensure-scored handle req))
+             (rgen (plist-get req :result-gen))
+             (filtered (plist-get req :result-filtered))
+             (exit (fzfa-proc-handle-exit-status handle))
+             ;; Report stderr only on a failed exit — benign warnings on
+             ;; a successful producer must not trip the failure report.
+             (stderr (and (fzfa-proc-handle-dead handle)
+                          (integerp exit) (/= exit 0)
+                          (not (string-empty-p
+                                (or (fzfa-proc-handle-stderr handle)
+                                    "")))
+                          (fzfa-proc-handle-stderr handle))))
+        (append
+         (list :state (fzfa--proc-request-state handle req)
+               :request-id request-id
+               :latest-request-id latest
+               :result-request-id request-id
+               :filtered (or filtered 0)
+               :total pool
+               :pool-generation pool
+               :stale (and (integerp rgen) (/= rgen gen))
+               :snapshot-generation gen
+               :producer-exit-status exit
+               :error (plist-get req :error))
+         (when stderr (list :producer-error stderr))))))))
+
+(defun fzfa--proc-snapshot (handle request-id)
+  "Return the snapshot plist for REQUEST-ID on HANDLE.
+
+Same fields as `fzfa--proc-status' plus :candidates — the request's
+top-`limit' scored strings, present whenever a score exists (final
+AND partial results both materialize through here)."
+  (let* ((request-id (or request-id
+                         (1- (fzfa-proc-handle-next-request handle))))
+         (status (fzfa--proc-status handle request-id))
+         (req (fzfa--proc-request handle request-id)))
+    (if (or (null req)
+            (memq (plist-get status :state) '(superseded failed)))
+        status
+      (append status
+              (list :candidates
+                    (or (plist-get req :result-cands) '()))))))
+
+(defun fzfa--async-start (cmd dir)
+  "Start an async producer for CMD in DIR on the active backend.
+
+Native fzf-native session API where available; otherwise the Elisp
+process backend on `fzfa--proc-backend-systems'."
+  (if (fzfa--native-command-api-p)
+      (fzfa--bridge-defcustoms #'fzf-native-async-start cmd dir)
+    (fzfa--proc-start cmd dir)))
+
+(defun fzfa--async-status (handle &optional request-id)
+  "Return STATUS for HANDLE's REQUEST-ID on the active backend."
+  (if (fzfa-proc-handle-p handle)
+      (fzfa--proc-status handle request-id)
+    (fzf-native-async-status handle request-id)))
+
+(defun fzfa--async-snapshot (handle &optional request-id)
+  "Return SNAPSHOT for HANDLE's REQUEST-ID on the active backend."
+  (if (fzfa-proc-handle-p handle)
+      (fzfa--proc-snapshot handle request-id)
+    (fzf-native-async-snapshot handle request-id)))
 
 ;;; History
 
@@ -2754,13 +3128,15 @@ to eager-start via `fzf-native-async-start' or to defer."
 A failed submit is terminal for this request signature.  It must not become
 an endless pending/resubmit loop, and nil must never reach snapshot because a
 nil request id means \"latest\" rather than \"this query\"."
-  (condition-case err
-      (or (fzfa--bridge-defcustoms
-           #'fzf-native-async-submit
-           handle query limit)
-          '(failed "native matcher rejected request"))
-    (error
-     (list 'failed (error-message-string err)))))
+  (if (fzfa-proc-handle-p handle)
+      (fzfa--proc-submit handle query limit)
+    (condition-case err
+        (or (fzfa--bridge-defcustoms
+             #'fzf-native-async-submit
+             handle query limit)
+            '(failed "native matcher rejected request"))
+      (error
+       (list 'failed (error-message-string err))))))
 
 (defun fzfa--source-request-signature (query limit)
   "Return the complete native request identity for QUERY and LIMIT."
@@ -2909,7 +3285,7 @@ t so the outer frontend render cannot replace it with its older snapshot."
          (materialization-key (fzfa--source-materialization-key nil))
          (snapshot (while-no-input
                      (fzfa--bridge-defcustoms
-                      #'fzf-native-async-snapshot handle request-id)))
+                      #'fzfa--async-snapshot handle request-id)))
          (output-state (unless (eq snapshot t)
                          (fzfa--session-output-state snapshot request-id))))
     (cond
@@ -2990,10 +3366,11 @@ Returns one of:
   (pending . TOTAL)            — QUERY is still in flight
 
 A changed request is submitted once.  Later renders poll metadata through
-`fzf-native-async-status'.  Each usable snapshot generation is materialized
-once per presentation policy.  Partial results must belong to this request."
-  (unless (fzfa--session-api-p)
-    (error "fzfa: fzf-native 2.7 session API is unavailable"))
+the active backend's status call.  Each usable snapshot generation is
+materialized once per presentation policy.  Partial results must belong
+to this request."
+  (unless (fzfa--command-api-p)
+    (error "fzfa: no async session backend is available"))
   (let* ((handle (fzfa-source-handle src))
          (request-id (fzfa--source-submit src query limit))
          (request-epoch (fzfa-source-request-epoch src)))
@@ -3006,7 +3383,7 @@ once per presentation policy.  Partial results must belong to this request."
       t)
      (t
       (let ((status (while-no-input
-                      (fzf-native-async-status handle request-id)))
+                      (fzfa--async-status handle request-id)))
             output-state)
         ;; Producer and matcher lifecycles are independent.  A source
         ;; can fail after emitting useful candidates while this request
@@ -3202,22 +3579,23 @@ it is off by default."
   :group 'fzfa)
 
 (defun fzfa--spawn (cmd dir)
-  "Start a `fzf-native' async handle for CMD in DIR.
+  "Start an async handle for CMD in DIR.
 
-Applies `fzfa-source-spawn-transform-function' first so extensions
-can rewrite CMD/DIR before the shell fork."
+Uses the native fzf-native session API where available, else the
+Elisp process backend on `fzfa--proc-backend-systems'.  Applies
+`fzfa-source-spawn-transform-function' first so extensions can
+rewrite CMD/DIR before the shell fork."
   (unless (fzfa--command-api-p)
     (user-error
-     (concat "fzfa: command sources require fzf-native 2.7's session API, "
-             "which is unavailable on %s; :candidates sources remain "
-             "supported")
+     (concat "fzfa: command sources require fzf-native 2.7's session API "
+             "or a supported process backend, neither of which is "
+             "available on %s; :candidates sources remain supported")
      system-type))
   (let ((pair (or (and fzfa-source-spawn-transform-function
                        (funcall fzfa-source-spawn-transform-function
                                 cmd dir))
                   (cons cmd dir))))
-    (fzfa--bridge-defcustoms
-     #'fzf-native-async-start (car pair) (cdr pair))))
+    (fzfa--async-start (car pair) (cdr pair))))
 
 (defun fzfa-source--restart (source new-cmd refresh-fn)
   "Restart SOURCE's producer with NEW-CMD.
@@ -3617,7 +3995,12 @@ PATH and whose command symbol is bound: %s."
  '((fzfa-fd       :executable "fd")
    (fzfa-rg-files :executable "rg")
    (fzfa-ag-files :executable "ag")
-   (fzfa-find     :executable "find"))) ;; -> `fzfa-smart-find'
+   (fzfa-find     :executable "find"
+                  :predicate (lambda ()
+                               ;; Windows' System32 find.exe is the DOS
+                               ;; string-search tool, not POSIX find.
+                               (not (memq system-type
+                                         '(windows-nt ms-dos))))))) ;; -> `fzfa-smart-find'
 
 (fzfa-smart-define
  'grep

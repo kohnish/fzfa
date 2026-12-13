@@ -41,6 +41,8 @@ Set to nil to search the whole index."
 
 .app bundles are opened with `open'; all other results open with `find-file'."
   (interactive)
+  (unless (eq system-type 'darwin)
+    (user-error "Spotlight (mdfind) requires macOS"))
   (when-let* ((result (fzfa-completing-read
                        :prompt "spotlight: "
                        :command "mdfind 'kMDItemFSName != \"\"'")))
@@ -54,6 +56,8 @@ Set to nil to search the whole index."
 
 Opens the selection with `open'."
   (interactive)
+  (unless (eq system-type 'darwin)
+    (user-error "Spotlight (mdfind) requires macOS"))
   (when-let*
       ((result
         (fzfa-completing-read
@@ -69,6 +73,8 @@ Opens the selection with `open'."
 
 Constrained to `fzfa-spotlight-audio-directories'."
   (interactive)
+  (unless (eq system-type 'darwin)
+    (user-error "Spotlight (mdfind) requires macOS"))
   (let* ((query "'kMDItemContentTypeTree == \"public.audio\"'")
          (command
           (if fzfa-spotlight-audio-directories

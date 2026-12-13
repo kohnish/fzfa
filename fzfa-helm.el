@@ -206,7 +206,6 @@ before the idle delay elapses -> timer fires post-cleanup ->
 (declare-function helm-execute-persistent-action "helm-core")
 (declare-function fzf-native-async-start "ext:fzf-native-module")
 (declare-function fzf-native-async-stop "ext:fzf-native-module")
-(declare-function fzf-native-async-status "ext:fzf-native-module")
 (declare-function fzf-native-score-all "ext:fzf-native-module")
 
 ;;; Stats display helpers
@@ -223,7 +222,7 @@ updates live as new candidates stream in — helm re-calls `:header-name'
 on every `helm-force-update', which is what the polling timers in the
 async / multi handlers trigger on each generation tick."
   (if-let* ((handle)
-            (status (fzf-native-async-status handle))
+            (status (fzfa--async-status handle))
             (counts
              (cons (or (plist-get status :filtered) 0)
                    (fzfa--async-collected-total status))))

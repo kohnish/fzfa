@@ -24,7 +24,12 @@
 
 (require 'fzfa)
 
-(defcustom fzfa-find-command "find ."
+(defcustom fzfa-find-command
+  (if (eq system-type 'windows-nt)
+      ;; `dir /b /s /a-d' lists files recursively as absolute paths;
+      ;; Windows' find.exe is the unrelated DOS string-search tool.
+      "dir /b /s /a-d"
+    "find .")
   "Shell command used by `fzfa-find'.
 
 Run from `default-directory'; stdout lines become file candidates."

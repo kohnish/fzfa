@@ -70,11 +70,16 @@ for `fzf-native-async-start' (which execs it via /bin/sh -c)."
          (port-args (if port (format " -p %s" port) ""))
          (remote-cmd (format "cd %s && %s"
                              (shell-quote-argument localname)
-                             cmd)))
+                             cmd))
+         ;; The remote payload must survive the LOCAL shell: cmdproxy
+         ;; on Windows doesn't strip single quotes, so double-quote it.
+         (quoted-remote (if (eq system-type 'windows-nt)
+                            (format "\"%s\"" remote-cmd)
+                          (shell-quote-argument remote-cmd))))
     (format "ssh%s %s %s"
             port-args
             (shell-quote-argument target)
-            (shell-quote-argument remote-cmd))))
+            quoted-remote)))
 
 (defun fzfa-tramp--transform (cmd dir)
   "Spawn transform for `fzfa-source-spawn-transform-function'.

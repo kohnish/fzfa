@@ -104,7 +104,10 @@ by a shallower parent, then streams fd (or find) output through fzf."
     (unless dirs
       (user-error "No local file-visiting buffers found"))
     (let* ((fd   (executable-find "fd"))
-           (find (executable-find "find"))
+           ;; Windows' System32 find.exe is the DOS string-search
+           ;; tool, not POSIX find — never use it as a fallback.
+           (find (and (not (memq system-type '(windows-nt ms-dos)))
+                      (executable-find "find")))
            (dir-args (mapconcat #'shell-quote-argument dirs " "))
            (command
             (cond
